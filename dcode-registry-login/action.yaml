@@ -1,25 +1,98 @@
 name: Login to Dcode Terraform Registry
-description: Login to Dcode Terraform Registry
+description: >-
+  Obtain a token for registry.dcode.tech and store it in ~/.terraform.d/credentials.tfrc.json.
+  Two login methods, picked by the inputs you pass:
+    IAM   - `role-arn` set (or no username/password at all): sign in with the job's AWS identity.
+            No secrets. The job's AWS role must be allowed to sts:AssumeRole the Dcode-side role
+            arn:aws:iam::767398028162:role/terraform-internal-registry-<customer>.
+    Dex   - `username` + `password` set: the original static-credential login (kept until the
+            static credentials are decommissioned).
 
 inputs:
+  role-arn:
+    description: >-
+      Dcode-side IAM role to assume for the registry login
+      (arn:aws:iam::767398028162:role/terraform-internal-registry-<customer>).
+      Leave empty together with username/password to log in as the job's own AWS role.
+    required: false
+    default: ''
+  registry:
+    description: Registry host
+    required: false
+    default: registry.dcode.tech
   username:
-    description: 'Dcode Terraform Registry username'
-    required: true
+    description: Dcode Terraform Registry username (Dex static login; omit when using IAM)
+    required: false
+    default: ''
   password:
-    description: 'Dcode Terraform Registry password'
-    required: true
+    description: Dcode Terraform Registry password (Dex static login; omit when using IAM)
+    required: false
+    default: ''
+
+outputs:
+  method:
+    description: Login method used, `iam` or `dex`
+    value: ${{ steps.select.outputs.method }}
+  tenant:
+    description: Tenant the registry assigned (IAM login only)
+    value: ${{ steps.iam.outputs.tenant }}
 
 runs:
   using: "composite"
   steps:
+    - name: Select login method
+      id: select
+      shell: bash
+      env:
+        ROLE_ARN: ${{ inputs.role-arn }}
+        REGISTRY_USER: ${{ inputs.username }}
+        REGISTRY_PASS: ${{ inputs.password }}
+      run: |
+        set -euo pipefail
+        if [[ -n "$ROLE_ARN" || ( -z "$REGISTRY_USER" && -z "$REGISTRY_PASS" ) ]]; then
+          echo "method=iam" >> "$GITHUB_OUTPUT"
+        elif [[ -n "$REGISTRY_USER" && -n "$REGISTRY_PASS" ]]; then
+          echo "method=dex" >> "$GITHUB_OUTPUT"
+        else
+          echo "::error::pass either role-arn (IAM login) or both username and password (Dex login)"
+          exit 2
+        fi
+
+    # ---------------------------------------------------------------- IAM login (no secrets)
+    - name: Login to registry with IAM identity
+      id: iam
+      if: steps.select.outputs.method == 'iam'
+      shell: bash
+      env:
+        ROLE_ARN: ${{ inputs.role-arn }}
+        REGISTRY: ${{ inputs.registry }}
+      run: |
+        set -euo pipefail
+        args=(--registry "$REGISTRY" --json)
+        [[ -n "$ROLE_ARN" ]] && args+=(--role "$ROLE_ARN")
+        response="$(bash "${GITHUB_ACTION_PATH}/registry-login.sh" "${args[@]}")"
+        token="$(printf '%s' "$response" | jq -r .token)"
+        tenant="$(printf '%s' "$response" | jq -r .tenant)"
+        echo "::add-mask::${token}"
+        echo "tenant=${tenant}" >> "$GITHUB_OUTPUT"
+
+        mkdir -p "$HOME/.terraform.d"
+        umask 077
+        jq -n --arg host "$REGISTRY" --arg token "$token" \
+          '{credentials: {($host): {token: $token}}}' > "$HOME/.terraform.d/credentials.tfrc.json"
+        echo "✅ registry token for tenant ${tenant} (expires in $(printf '%s' "$response" | jq -r .expires_in)s) written to ~/.terraform.d/credentials.tfrc.json"
+
+    # ---------------------------------------------------------------- Dex static login (unchanged)
     - name: Install oauth2c
+      if: steps.select.outputs.method == 'dex'
       shell: bash
       run: |
         curl -sSfL https://raw.githubusercontent.com/cloudentity/oauth2c/master/install.sh | \
           sh -s -- -b /tmp latest
         chmod +x /tmp/oauth2c
 
-    - name: Login to registry
+    - name: Login to registry with username/password
+      if: steps.select.outputs.method == 'dex'
       shell: bash
       run: |
         TOKEN=$(/tmp/oauth2c 'https://login.dcode.tech' \
@@ -33,12 +106,13 @@ runs:
           --password $REGISTRY_PASS \
           --silent | jq '.access_token' -r \
         )
-        
+        echo "::add-mask::${TOKEN}"
+
         mkdir -p $HOME/.terraform.d
         cat << EOF > $HOME/.terraform.d/credentials.tfrc.json
             {
               "credentials": {
-                "registry.dcode.tech": {
+                "$REGISTRY_HOST": {
                   "token": "$TOKEN"
                 }
               }
@@ -47,4 +121,4 @@ runs:
       env:
         REGISTRY_USER: ${{ inputs.username }}
         REGISTRY_PASS: ${{ inputs.password }}
-
+        REGISTRY_HOST: ${{ inputs.registry }}

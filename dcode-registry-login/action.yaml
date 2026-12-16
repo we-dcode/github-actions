@@ -15,6 +15,16 @@ inputs:
     description: Registry host
     required: false
     default: registry.dcode.tech
+  # Declared so a v1 caller who still passes these gets a clear error, not
+  # "role-arn is required".
+  username:
+    description: Removed in v2. Use we-dcode/github-actions/dcode-registry-login@v1.
+    required: false
+    default: ""
+  password:
+    description: Removed in v2. Use we-dcode/github-actions/dcode-registry-login@v1.
+    required: false
+    default: ""
 
 outputs:
   tenant:
@@ -30,25 +40,46 @@ runs:
       env:
         ROLE_ARN: ${{ inputs.role-arn }}
         REGISTRY: ${{ inputs.registry }}
+        LEGACY_USERNAME: ${{ inputs.username }}
+        LEGACY_PASSWORD: ${{ inputs.password }}
       run: |
         set -euo pipefail
+        if [[ -n "${LEGACY_USERNAME}" || -n "${LEGACY_PASSWORD}" ]]; then
+          echo "::error::username/password login was removed in v2, use we-dcode/github-actions/dcode-registry-login@v1"
+          exit 2
+        fi
         if [[ -z "$ROLE_ARN" ]]; then
           echo "::error::role-arn is required"
           exit 2
         fi
-        response="$(bash "${GITHUB_ACTION_PATH}/registry-login.sh" --role "$ROLE_ARN" --registry "$REGISTRY" --json)"
-        token="$(printf '%s' "$response" | jq -r .token)"
-        tenant="$(printf '%s' "$response" | jq -r .tenant)"
+
+        if ! response="$(bash "${GITHUB_ACTION_PATH}/registry-login.sh" --role "$ROLE_ARN" --registry "$REGISTRY" --json")"; then
+          echo "::error::dcode-registry-login: IAM login to ${REGISTRY} failed (see registry-login lines above)"
+          exit 1
+        fi
+        token="$(printf '%s' "$response" | jq -r '.token // empty')"
+        tenant="$(printf '%s' "$response" | jq -r '.tenant // empty')"
+        if [[ -z "$token" || -z "$tenant" ]]; then
+          echo "::error::dcode-registry-login: login response missing token or tenant"
+          exit 1
+        fi
         echo "::add-mask::${token}"
         echo "tenant=${tenant}" >> "$GITHUB_OUTPUT"
 
         # Later steps in this job read TF_TOKEN_<host>. Terraform prefers this
-        # over the credentials file. Dots in the host become underscores.
-        var="TF_TOKEN_$(printf '%s' "$REGISTRY" | tr '.-' '__')"
+        # over the credentials file. '.' -> '_', '-' -> '__'.
+        var="TF_TOKEN_$(printf '%s' "$REGISTRY" | sed 's/-/__/g; s/\./_/g')"
         echo "${var}=${token}" >> "$GITHUB_ENV"
 
-        mkdir -p "$HOME/.terraform.d"
+        # Keep credentials for other hosts already in the file.
+        creds="${HOME}/.terraform.d/credentials.tfrc.json"
         umask 077
-        jq -n --arg host "$REGISTRY" --arg token "$token" \
-          '{credentials: {($host): {token: $token}}}' > "$HOME/.terraform.d/credentials.tfrc.json"
+        mkdir -p "${HOME}/.terraform.d"
+        existing='{}'
+        if [[ -s "${creds}" ]] && jq -e -s 'length == 1 and (.[0] | type == "object") and ((.[0].credentials // {}) | type == "object")' "${creds}" >/dev/null 2>&1; then
+          existing=$(cat "${creds}")
+        fi
+        jq --arg host "$REGISTRY" --arg token "$token" \
+          '.credentials[$host] = {token: $token}' <<<"${existing}" > "${creds}.tmp"
+        mv "${creds}.tmp" "${creds}"
         echo "registry token for tenant ${tenant} (expires in $(printf '%s' "$response" | jq -r .expires_in)s) exported as ${var}"

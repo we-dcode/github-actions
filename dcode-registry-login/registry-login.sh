@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Usage: registry-login.sh --role <arn> [--registry <host>] [--json|--export|--terraformrc]
 set -euo pipefail
 
 REGISTRY="${REGISTRY_HOST:-registry.dcode.tech}"
@@ -8,6 +9,11 @@ SESSION_NAME="registry-login-${CODEBUILD_BUILD_ID:-${GITHUB_RUN_ID:-$$}}"
 SESSION_NAME="${SESSION_NAME//[^A-Za-z0-9=,.@_-]/-}"
 SESSION_NAME="${SESSION_NAME:0:64}"
 
+tf_token_suffix() {
+  # Terraform: '.' -> '_', '-' -> '__' (see TF_TOKEN_<host> docs).
+  printf '%s' "$1" | sed 's/-/__/g; s/\./_/g'
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --role) ROLE_ARN="$2"; shift 2 ;;
@@ -15,7 +21,16 @@ while [[ $# -gt 0 ]]; do
     --terraformrc) OUTPUT="terraformrc"; shift ;;
     --export) OUTPUT="export"; shift ;;
     --json) OUTPUT="json"; shift ;;
-    -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
+    -h|--help)
+      printf '%s\n' \
+        "Usage: registry-login.sh --role <arn> [--registry <host>] [--json|--export|--terraformrc]" \
+        "  --role       IAM role to assume in the Dcode registry account" \
+        "  --registry   Registry host (default: registry.dcode.tech)" \
+        "  --json       Print the login JSON response" \
+        "  --export     Print export TF_TOKEN_<host>=... (default)" \
+        "  --terraformrc Write ~/.terraformrc credentials block"
+      exit 0
+      ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -40,14 +55,17 @@ elif [[ -z "${AWS_ACCESS_KEY_ID:-}" ]]; then
 fi
 
 # --- 2 + 3. sign GetCallerIdentity, exchange it ----------------------------------
+# Always sign against sts.us-east-1 (not the runner region). Opt-in regions like
+# il-central-1 may not have STS enabled; registry-auth accepts regional STS URLs
+# but us-east-1 is always available.
 response="$(REGISTRY_HOST="$REGISTRY" python3 - <<'PY'
-import datetime, hashlib, hmac, json, os, sys, urllib.request, urllib.error
+import datetime, hashlib, hmac, json, os, sys, time, urllib.error, urllib.request
 
 registry = os.environ["REGISTRY_HOST"]
 akid, secret = os.environ["AWS_ACCESS_KEY_ID"], os.environ["AWS_SECRET_ACCESS_KEY"]
 token = os.environ.get("AWS_SESSION_TOKEN", "")
-region = os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION") or "us-east-1"
-host = f"sts.{region}.amazonaws.com"
+region = "us-east-1"
+host = "sts.us-east-1.amazonaws.com"
 url = f"https://{host}/"
 body = "Action=GetCallerIdentity&Version=2011-06-15"
 now = datetime.datetime.now(datetime.timezone.utc)
@@ -73,13 +91,33 @@ signature = hmac.new(k, string_to_sign.encode(), hashlib.sha256).hexdigest()
 headers["authorization"] = f"AWS4-HMAC-SHA256 Credential={akid}/{scope}, SignedHeaders={signed}, Signature={signature}"
 
 proof = json.dumps({"method": "POST", "url": url, "headers": headers, "body": body}).encode()
-req = urllib.request.Request(f"https://{registry}/v1/iam/login", data=proof, method="POST",
-                             headers={"Content-Type": "application/json", "User-Agent": "registry-login/1"})
-try:
-    with urllib.request.urlopen(req, timeout=15) as r:
-        sys.stdout.write(r.read().decode())
-except urllib.error.HTTPError as e:
-    sys.stderr.write(f"registry-login: {e.code} from /v1/iam/login: {e.read().decode()[:300]}\n")
+login_url = f"https://{registry}/v1/iam/login"
+
+last_err = None
+for attempt in range(1, 6):
+    req = urllib.request.Request(
+        login_url, data=proof, method="POST",
+        headers={"Content-Type": "application/json", "User-Agent": "registry-login/1"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            sys.stdout.write(r.read().decode())
+        break
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode(errors="replace")[:200].replace("\r", " ").replace("\n", " ")
+        last_err = f"HTTP {e.code} from /v1/iam/login: {detail}"
+        # Retry transient server errors; 4xx is a real reject.
+        if e.code < 500 or attempt == 5:
+            sys.stderr.write(f"registry-login: {last_err}\n")
+            sys.exit(1)
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        last_err = f"could not reach {login_url}: {e}"
+        if attempt == 5:
+            sys.stderr.write(f"registry-login: {last_err}\n")
+            sys.exit(1)
+    time.sleep(min(2 ** (attempt - 1), 8))
+else:
+    sys.stderr.write(f"registry-login: {last_err}\n")
     sys.exit(1)
 PY
 )"
@@ -92,7 +130,7 @@ if [[ -n "${GITHUB_ACTIONS:-}" && "$OUTPUT" != "json" ]]; then echo "::add-mask:
 
 case "$OUTPUT" in
   export)
-    printf 'export TF_TOKEN_%s=%q\n' "$(printf '%s' "$REGISTRY" | tr '.-' '__')" "$token" ;;
+    printf 'export TF_TOKEN_%s=%q\n' "$(tf_token_suffix "$REGISTRY")" "$token" ;;
   terraformrc)
     umask 077
     printf 'credentials "%s" {\n  token = "%s"\n}\n' "$REGISTRY" "$token" > "${HOME}/.terraformrc"

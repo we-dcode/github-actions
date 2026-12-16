@@ -11,12 +11,25 @@ Logs a job into the registry with an AWS IAM role and exports `TF_TOKEN_registry
   with:
     terraform_wrapper: false
 
-- uses: we-dcode/github-actions/dcode-registry-login@main
+- uses: we-dcode/github-actions/dcode-registry-login@v2
   with:
     role-arn: arn:aws:iam::767398028162:role/terraform-internal-registry-<customer>
 ```
 
 The job must already be running with AWS credentials that can assume `role-arn`. On a CodeBuild runner that is the project service role. On a GitHub-hosted runner, call `aws-actions/configure-aws-credentials` first.
+
+### Username / password (v1 only)
+
+Username/password login was removed in v2. To keep using it, pin `@v1`:
+
+```yaml
+- uses: we-dcode/github-actions/dcode-registry-login@v1
+  with:
+    username: ${{ secrets.DCODE_REGISTRY_USERNAME }}
+    password: ${{ secrets.DCODE_REGISTRY_PASSWORD }}
+```
+
+Passing `username` or `password` to `@v2` fails with a pointer to `@v1`.
 
 ### How the login works
 
@@ -97,7 +110,6 @@ Install Terraform in the same job, then log in. `terraform_wrapper: false` keeps
 ```yaml
 permissions:
   contents: read
-  id-token: write
 
 jobs:
   plan:
@@ -110,7 +122,7 @@ jobs:
           terraform_version: "1.9.8"
           terraform_wrapper: false
 
-      - uses: we-dcode/github-actions/dcode-registry-login@main
+      - uses: we-dcode/github-actions/dcode-registry-login@v2
         with:
           role-arn: arn:aws:iam::767398028162:role/terraform-internal-registry-<customer>
 
@@ -152,7 +164,10 @@ A successful line has `"result":"ok"`, the customer tenant, and the role ARN fro
 |---|---|---|
 | `role-arn` | required | Dcode role from step 1. |
 | `registry` | `registry.dcode.tech` | Host written into `TF_TOKEN_<host>`. |
+| `username` / `password` | — | Rejected in v2 (use `@v1`). |
 
 Output: `tenant`.
 
 The action needs `aws`, `python3`, and `jq`. GitHub-hosted runners and CodeBuild standard images already have them.
+
+STS GetCallerIdentity is always signed against `sts.us-east-1.amazonaws.com` (not the runner region).

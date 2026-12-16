@@ -9,7 +9,7 @@ Setup for a new customer (Dcode role, tenant map, CI `sts:AssumeRole`, workflow)
   with:
     terraform_wrapper: false
 
-- uses: we-dcode/github-actions/dcode-registry-login@main
+- uses: we-dcode/github-actions/dcode-registry-login@v2
   with:
     role-arn: arn:aws:iam::767398028162:role/terraform-internal-registry-<customer>
 ```
@@ -24,5 +24,7 @@ The job must already have AWS credentials that can `sts:AssumeRole` that role. C
 | `registry` | `registry.dcode.tech` | |
 
 Output: `tenant`.
+
+Username/password login was removed in v2. To keep using it, pin `@v1`.
 
 `registry-login.sh` is the same client as `gitea-devops/registry-auth/client/registry-login.sh`. It needs `aws`, `python3`, and `jq`.
